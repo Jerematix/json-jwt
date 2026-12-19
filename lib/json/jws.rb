@@ -63,6 +63,10 @@ module JSON
       [:ES256, :ES384, :ES512, :ES256K].include? alg&.to_sym
     end
 
+    def ml_dsa?
+      JWK::ML_DSA_OIDS.key? alg.to_s
+    end
+
     def autodetected_algorithm_from(private_key_or_secret)
       private_key_or_secret = with_jwk_support private_key_or_secret
       case private_key_or_secret
@@ -83,6 +87,9 @@ module JSON
         else
           raise UnknownAlgorithm.new('Unknown EC Curve')
         end
+      when OpenSSL::PKey::PKey
+        JWK.ml_dsa_algorithm(private_key_or_secret)&.to_sym or
+        raise UnexpectedAlgorithm.new('Signature algorithm auto-detection failed')
       else
         raise UnexpectedAlgorithm.new('Signature algorithm auto-detection failed')
       end
@@ -116,12 +123,18 @@ module JSON
           private_key.sign(digest, signature_base_string),
           private_key
         )
+      when ml_dsa?
+        private_key = private_key_or_secret
+        verify_ml_dsa_key! private_key
+        # Pure ML-DSA with an empty context string (RFC 9964, section 5).
+        private_key.sign nil, signature_base_string
       else
         raise UnexpectedAlgorithm.new('Unknown Signature Algorithm')
       end
     end
 
     def valid?(public_key_or_secret)
+      verify_akp_key_usage! public_key_or_secret
       public_key_or_secret = with_jwk_support public_key_or_secret
       case
       when hmac?
@@ -137,11 +150,36 @@ module JSON
         public_key = public_key_or_secret
         verify_ecdsa_group! public_key
         public_key.verify digest, raw_to_asn1(signature, public_key), signature_base_string
+      when ml_dsa?
+        public_key = public_key_or_secret
+        verify_ml_dsa_key! public_key
+        public_key.verify nil, signature, signature_base_string
       else
         raise UnexpectedAlgorithm.new('Unknown Signature Algorithm')
       end
     rescue TypeError => e
       raise UnexpectedAlgorithm.new(e.message)
+    end
+
+    # An AKP JWK only serves the algorithm it names, and ML-DSA only accepts AKP JWKs.
+    def verify_akp_key_usage!(key)
+      jwk = case key
+      when JWK::Set
+        key[kid]
+      when JWK
+        key
+      end
+      return unless jwk
+
+      if ml_dsa? ? !(jwk.akp? && jwk[:alg].to_s == alg.to_s) : jwk.akp?
+        raise UnexpectedAlgorithm.new('Unexpected Key Type')
+      end
+    end
+
+    def verify_ml_dsa_key!(key)
+      unless key.is_a?(OpenSSL::PKey::PKey) && JWK.ml_dsa_algorithm(key) == alg.to_s
+        raise UnexpectedAlgorithm.new('Unexpected Key Type')
+      end
     end
 
     def verify_ecdsa_group!(key)
